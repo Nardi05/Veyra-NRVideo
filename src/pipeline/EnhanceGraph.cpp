@@ -2361,7 +2361,7 @@ bool EnhanceGraph::initHudLock() {
     using Mode = HudLock::StaticMode;
     auto mode = fgEnabled_ && !presentSinkFg() ? Mode::Inpaint : Mode::ComposeOnly;
     if (vfgPair) {
-        const bool high = desc_.vfgQuality == 2u || desc_.frameGenerationBackend == engine::FrameGenerationBackend::AmdVfg;
+        const bool high = desc_.vfgQuality == 2u || (desc_.frameGenerationBackend == engine::FrameGenerationBackend::AmdVfg && desc_.vfgQuality != 1u);
         mode = high && desc_.fgMultiplier == 2u ? Mode::VfgHigh2x : Mode::VfgPair;
     }
     if(!pass->initialize(context_.device(),workW_,workH_,outputFormat(),
@@ -2374,7 +2374,10 @@ bool EnhanceGraph::initHudLock() {
     return true;
 }
 void EnhanceGraph::composeHudLock(ID3D12GraphicsCommandList* list,unsigned generatedSlot,unsigned heldParity,bool useNewerHud,float t){
-    if(!desc_.hudAllEffects&&hudLock_&&!hudLock_->compose(list,tracker_,generatedSlot,heldParity,useNewerHud,t,amdVfgBackend_ != nullptr))
+    // VfgHudGuard only runs inside the VFG High final merge shader (VfgAmdFinalMerge / Direct),
+    // not inside VfgAmdMedFinalWarp (Medium quality == 1). Never suppress post-FG cleanup on Medium.
+    const bool guardedWarp = amdVfgBackend_ != nullptr && desc_.vfgQuality != 1u;
+    if(!desc_.hudAllEffects&&hudLock_&&!hudLock_->compose(list,tracker_,generatedSlot,heldParity,useNewerHud,t,guardedWarp))
         veyra::log::warn("hud-lock",std::format("compose skipped slot={} held={}",generatedSlot,heldParity));
 }
 
@@ -2880,10 +2883,22 @@ bool EnhanceGraph::initNgxFeatures(const std::atomic<bool>* rdna3StartupCancel)
     if (srEnabled_ && !desc_.noFeatures && (dlssFinal||dlssFirst||ngxVideoSrPass(desc_,vsr183Native_))) {
         // DLSS SR: the final pass reads the source, or under double SR the reduced
         // first result; a first DLSS pass enlarges the source into the first result.
+        // Pick NVSDK_NGX_PerfQuality_Value matching the actual scale ratio so DLSS 4 / 4.5
+        // uses the trained receptive field for 1440p->4K (1.5x = MaxQuality=2) rather than
+        // hardcoding Balanced (1) across every input resolution.
+        const auto dlssPerfQuality = [](uint32_t inW, uint32_t inH, uint32_t outW, uint32_t outH) -> int {
+            if (!inW || !inH) return 1;
+            const double s = std::max(double(outW) / double(inW), double(outH) / double(inH));
+            if (s <= 1.60) return 2; // MaxQuality (1.5x, e.g. 1440p -> 4K)
+            if (s <= 1.85) return 1; // Balanced (~1.7x)
+            if (s <= 2.35) return 0; // MaxPerf (2.0x, e.g. 1080p -> 4K)
+            return 3;                // UltraPerformance (>=2.5x, e.g. 720p -> 4K)
+        };
         ngx::DlssSrBackend::CreateDesc sd{};
         sd.inputWidth = desc_.dualSr?srInW_:srcW_; sd.inputHeight = desc_.dualSr?srInH_:srcH_;
         sd.outputWidth = workW_; sd.outputHeight = workH_;
-        sd.perfQuality = 1; sd.enableOutputSubrects = false; sd.model = desc_.dlssSrModel;
+        sd.perfQuality = dlssPerfQuality(sd.inputWidth, sd.inputHeight, sd.outputWidth, sd.outputHeight);
+        sd.enableOutputSubrects = false; sd.model = desc_.dlssSrModel;
         ID3D12GraphicsCommandList* list = ring_->acquire(0, st);
         if (list == nullptr) { failedBackend_=engine::FailedBackend::Infrastructure; return false; }
         failedBackend_=engine::FailedBackend::Sr;
@@ -2906,6 +2921,7 @@ bool EnhanceGraph::initNgxFeatures(const std::atomic<bool>* rdna3StartupCancel)
             // Its own feature and history: the two DLSS SR passes differ in size.
             ngx::DlssSrBackend::CreateDesc first=sd;
             first.inputWidth=srcW_;first.inputHeight=srcH_;first.outputWidth=desc_.firstSrWidth;first.outputHeight=desc_.firstSrHeight;
+            first.perfQuality=dlssPerfQuality(first.inputWidth,first.inputHeight,first.outputWidth,first.outputHeight);
             firstDlssSrBackend_=std::make_unique<ngx::DlssSrBackend>();
             if(!firstDlssSrBackend_->create(*coreHost_,list,ngxParams_,first,st)||!firstDlssSrBackend_->created()){
                 veyra::log::error("dual-sr","first DLSS SR create failed");
@@ -4925,6 +4941,14 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         tracker_.transition(list,output,D3D12_RESOURCE_STATE_COMMON);
         return true;
     };
+    // TPDF dither before 8-bit sRGB / 10-bit PQ10 VSR encode prevents quantization banding
+    // from being amplified inside nvngx_vsr when FP16 values have been graded, NR-processed,
+    // or compressed into an 8-bit HDR proxy, while keeping ungraded clean sources noise-free.
+    const float srQuantStep = hdrVideoSrPq10_ ? (1.0f / 1023.0f) : (1.0f / 255.0f);
+    const bool srNeedsDither = (desc_.outputDitherStep >= 0.0f)
+        ? (desc_.outputDitherStep > 0.0f)
+        : (outputDitherStep() > 0.0f || (nrEnabled_ && nrCreated() && desc_.nrBeforeSr) || (desc_.hdrWorking() && !hdrVideoSrPq10_));
+    const float srEncodeDither = srNeedsDither ? srQuantStep : 0.0f;
     // First double SR pass on RTX Video SR: encode the stage input, evaluate,
     // then leave the linear first result (HDR restored against the source).
     auto firstVideoSr=[&]()->bool{
@@ -4932,7 +4956,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
             tracker_.queueTransition(list,srStageInput(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             tracker_.queueTransition(list,firstSrInput_.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             tracker_.flushBarriers(list);
-            const float encFirst[8]={uintBits(srcW_),uintBits(srcH_),uintBits(srcW_),uintBits(srcH_),hdrVideoSrPq10_?2.f:(desc_.hdrWorking()?3.f:1.f),0,0,0};
+            const float encFirst[8]={uintBits(srcW_),uintBits(srcH_),uintBits(srcW_),uintBits(srcH_),hdrVideoSrPq10_?2.f:(desc_.hdrWorking()?3.f:1.f),srEncodeDither,0,0};
             blitPass_.bind(list,encFirst,gpuHandleOf(blitPass_,22).ptr,gpuHandleOf(blitPass_,23).ptr);
             list->Dispatch((srcW_+15)/16,(srcH_+15)/16,1);
             tracker_.queueTransition(list,firstSrInput_.Get(),D3D12_RESOURCE_STATE_COMMON);
@@ -5047,6 +5071,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         tracker_.uavBarrier(list,srPrescaled_.Get());
         tracker_.transition(list,srPrescaled_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     };
+    bool videoSrWroteVideoFrame = false;
     // RTX Video SR into the work texture: the single pass, or the second of a double SR.
     auto finalVideoSr=[&]()->bool{
         if(desc_.smartSr&&desc_.smartSrNativeCopy&&!(smartSrAuto_&&smartRuns&&smartSrW_)){
@@ -5067,9 +5092,32 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         const bool prescaled=srPrescaled_!=nullptr&&(!smartSrAuto_||smartExtent);
         const uint32_t inW=smartExtent?smartSrW_:srInW_,inH=smartExtent?smartSrH_:srInH_;
         tracker_.transition(list,videoSrInput_.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        const float enc[8]={uintBits(inW),uintBits(inH),uintBits(inW),uintBits(inH),hdrVideoSrPq10_?2.0f:(desc_.hdrWorking()?3.0f:1.0f),0,0,0};
+        const float enc[8]={uintBits(inW),uintBits(inH),uintBits(inW),uintBits(inH),hdrVideoSrPq10_?2.0f:(desc_.hdrWorking()?3.0f:1.0f),srEncodeDither,0,0};
         blitPass_.bind(list,enc,gpuHandleOf(blitPass_,prescaled?21:desc_.nrBeforeSr||sourcePostOutput_?18:0).ptr,gpuHandleOf(blitPass_,16).ptr);
         list->Dispatch((inW+15)/16,(inH+15)/16,1);
+        // Zero-roundtrip direct-to-videoFrame path: when NGX VSR outputs at exact work extent
+        // in the exact target format (4K HDR10 PQ10 or SDR RGBA8) and no post-SR linear passes
+        // consume workRgba_, write directly to videoFrame_[parity] to eliminate 2 full-frame
+        // 4K PQ/sRGB<->FP16 dispatches (~192 MB/frame VRAM traffic) and double quantization.
+        const bool directVideoSrOut =
+            !vfxSrBackend_ && videoSrBackend_ && !srResolveActive() &&
+            srOutW_ == workW_ && srOutH_ == workH_ &&
+            ((hdrVideoSrPq10_ && hdr10Output()) || (!desc_.hdrWorking() && !desc_.hdrOutput)) &&
+            !(nrEnabled_ && nrCreated() && desc_.finalNrAfterSr()) &&
+            preNrPasses_.empty() && !preNrColorOutput_ && tailPasses_.empty() &&
+            !videoHdrBackend_ && !nrHoldPass_ && !nrReusePass_ &&
+            !retainReferences && !desc_.writesProtectedOutput();
+        if (directVideoSrOut) {
+            tracker_.queueTransition(list,videoSrInput_.Get(),D3D12_RESOURCE_STATE_COMMON);
+            tracker_.queueTransition(list,videoFrame_[parity].Get(),D3D12_RESOURCE_STATE_COMMON);
+            tracker_.flushBarriers(list);
+            if(!videoSrBackend_->evaluate(list,videoSrInput_.Get(),videoFrame_[parity].Get(),desc_.dualSr?desc_.dualSrQuality:desc_.videoSrQuality,
+                                          smartSrAuto_?inW:0,smartSrAuto_?inH:0,desc_.vsrStrength)){failedBackend_=engine::FailedBackend::Sr;return false;}
+            tracker_.uavBarrier(list,videoFrame_[parity].Get());
+            videoSrWroteVideoFrame = true;
+            ++metrics_.srEvaluateCount;
+            return true;
+        }
         tracker_.queueTransition(list,videoSrInput_.Get(),D3D12_RESOURCE_STATE_COMMON);
         tracker_.queueTransition(list,videoSrOutput_.Get(),D3D12_RESOURCE_STATE_COMMON);
         tracker_.flushBarriers(list);
@@ -6174,8 +6222,8 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
         tracker_.transition(list,videoHdrOutput_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         gpuTimer_.mark(list,GpuStage::VideoHdr,true);
     }
-    // 5. Working frame -> SDR RGBA8 / HDR10 videoFrame[parity] (skipped when fused into final NR composite).
-    if(!fuseFinalNrOutput){
+    // 5. Working frame -> SDR RGBA8 / HDR10 videoFrame[parity] (skipped when fused into final NR composite or direct RTX VSR output).
+    if(!fuseFinalNrOutput&&!videoSrWroteVideoFrame){
         const UINT srcSlot = videoHdrBackend_?20:2;
         const UINT uavSlot = 3 + parity;
         tracker_.queueTransition(list, tailColorOutput_?tailColorOutput_:(nrEnabled_ && nrCreated() && desc_.finalNrAfterSr()) ? residualRgba_.Get() : (preNrColorOutput_?preNrColorOutput_:workRgba_.Get()),

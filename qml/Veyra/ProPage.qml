@@ -2737,6 +2737,8 @@ VPage {
                                 VSelect {
                                     objectName: "list-vfg-high-flow-resolution"
                                     options: parent.nativeDmlScale ? [
+                                        {id:"720", label:"720p"},
+                                        {id:"640", label:"640p"},
                                         {id:"540", label:qsTr("540p（默认）")},
                                         {id:"480", label:qsTr("480p（节能推荐）")},
                                         {id:"448", label:qsTr("448p（省显卡）")},

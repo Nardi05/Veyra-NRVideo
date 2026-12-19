@@ -32,6 +32,7 @@ ByteAddressBuffer stage1Out   : register(t3); // [1, 12, padH/4, padW/4] FP16
 ByteAddressBuffer cutFlags    : register(t4);
 RWTexture2D<float4> outTex    : register(u0);
 SamplerState linearClamp      : register(s0);
+#include "VfgCatmullRom.hlsli"
 
 float loadF16(ByteAddressBuffer buf, uint elemIdx)
 {
@@ -90,6 +91,18 @@ float2 makeWarpUv(float ox, float oy, float dx, float dy)
     float sx = clamp(ox + dx, loX, hiX);
     float sy = clamp(oy + dy, loY, hiY);
     return float2((sx + 0.5f) / float(srcW), (sy + 0.5f) / float(srcH));
+}
+
+float4 makeWarpBounds(float ox, float oy, float2 invTexSize)
+{
+    float maxX = float(srcW - 1u);
+    float maxY = float(srcH - 1u);
+    float loX = min(ox, kRimInset);
+    float hiX = max(ox, maxX - kRimInset);
+    float loY = min(oy, kRimInset);
+    float hiY = max(oy, maxY - kRimInset);
+    return float4((loX + 0.5f) * invTexSize.x, (loY + 0.5f) * invTexSize.y,
+                  (hiX + 0.5f) * invTexSize.x, (hiY + 0.5f) * invTexSize.y);
 }
 
 // How far (px) a warp target lies outside the source frame; 0 when it is inside.
@@ -211,10 +224,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float w0B = exp(l0B - lMax);
     float w1B = exp(l1B - lMax);
 
-    float3 c0A = prevTex.SampleLevel(linearClamp, makeWarpUv(fOx, fOy, dx0A, dy0A), 0.0f).rgb;
-    float3 c1A = currTex.SampleLevel(linearClamp, makeWarpUv(fOx, fOy, dx1A, dy1A), 0.0f).rgb;
-    float3 c0B = prevTex.SampleLevel(linearClamp, makeWarpUv(fOx, fOy, dx0B, dy0B), 0.0f).rgb;
-    float3 c1B = currTex.SampleLevel(linearClamp, makeWarpUv(fOx, fOy, dx1B, dy1B), 0.0f).rgb;
+    float2 texSize    = float2(float(srcW), float(srcH));
+    float2 invTexSize = float2(invSrcW, invSrcH);
+    float4 uvBounds   = makeWarpBounds(fOx, fOy, invTexSize);
+    float3 c0A = sampleWarpCatmullRom(prevTex, linearClamp, makeWarpUv(fOx, fOy, dx0A, dy0A), texSize, invTexSize, uvBounds);
+    float3 c1A = sampleWarpCatmullRom(currTex, linearClamp, makeWarpUv(fOx, fOy, dx1A, dy1A), texSize, invTexSize, uvBounds);
+    float3 c0B = sampleWarpCatmullRom(prevTex, linearClamp, makeWarpUv(fOx, fOy, dx0B, dy0B), texSize, invTexSize, uvBounds);
+    float3 c1B = sampleWarpCatmullRom(currTex, linearClamp, makeWarpUv(fOx, fOy, dx1B, dy1B), texSize, invTexSize, uvBounds);
 
     // Compare each off-frame tap with the weighted colour of the on-frame taps (skipped when all
     // taps are on-frame, or none is).

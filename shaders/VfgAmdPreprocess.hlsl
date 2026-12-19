@@ -18,6 +18,26 @@ Texture2D<float4> currTex : register(t1);
 RWByteAddressBuffer imgsPad : register(u0);
 SamplerState linearClamp : register(s0);
 
+float3 sampleFiltered(Texture2D<float4> tex, int fx, int fy, bool downscale, float invW, float invH)
+{
+    if (!downscale) {
+        float2 uv = float2((float(fx) + 0.5f) * invW, (float(fy) + 0.5f) * invH);
+        return tex.SampleLevel(linearClamp, uv, 0.0f).rgb;
+    }
+    // 3x3 binomial [1,2,1;2,4,2;1,2,1]/16 prefilter (matching VfgAmdMedPreprocess)
+    // suppresses high-frequency aliasing when downscaling 4K -> 540p/720p into FGXEMA32.
+    float u[3] = { float(fx) * invW, (float(fx) + 0.5f) * invW, (float(fx) + 1.0f) * invW };
+    float v[3] = { float(fy) * invH, (float(fy) + 0.5f) * invH, (float(fy) + 1.0f) * invH };
+    const float w1[3] = { 1.0f, 2.0f, 1.0f };
+    float3 acc = float3(0.0f, 0.0f, 0.0f);
+    [unroll] for (uint j = 0u; j < 3u; ++j) {
+        [unroll] for (uint i = 0u; i < 3u; ++i) {
+            acc += (w1[j] * w1[i]) * tex.SampleLevel(linearClamp, float2(u[i], v[j]), 0.0f).rgb;
+        }
+    }
+    return acc * (1.0f / 16.0f);
+}
+
 [numthreads(16, 16, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
 {
@@ -26,19 +46,21 @@ void main(uint3 dtid : SV_DispatchThreadID)
     uint f   = dtid.z;
     if (px0 >= padW || py >= padH || f >= 2u) return;
 
+    uint srcW = 0u, srcH = 0u;
+    prevTex.GetDimensions(srcW, srcH);
+    bool downscale = (flowW < srcW || flowH < srcH);
+
     int fx0 = clamp(int(px0)      - int(padL), 0, int(flowW) - 1);
     int fx1 = clamp(int(px0 + 1u) - int(padL), 0, int(flowW) - 1);
     int fy  = clamp(int(py)       - int(padT), 0, int(flowH) - 1);
 
     float invW = 1.0f / float(flowW);
     float invH = 1.0f / float(flowH);
-    float2 uv0 = float2((float(fx0) + 0.5f) * invW, (float(fy) + 0.5f) * invH);
-    float2 uv1 = float2((float(fx1) + 0.5f) * invW, (float(fy) + 0.5f) * invH);
 
-    float3 rgb0 = (f == 0u) ? prevTex.SampleLevel(linearClamp, uv0, 0.0f).rgb
-                            : currTex.SampleLevel(linearClamp, uv0, 0.0f).rgb;
-    float3 rgb1 = (f == 0u) ? prevTex.SampleLevel(linearClamp, uv1, 0.0f).rgb
-                            : currTex.SampleLevel(linearClamp, uv1, 0.0f).rgb;
+    float3 rgb0 = (f == 0u) ? sampleFiltered(prevTex, fx0, fy, downscale, invW, invH)
+                            : sampleFiltered(currTex, fx0, fy, downscale, invW, invH);
+    float3 rgb1 = (f == 0u) ? sampleFiltered(prevTex, fx1, fy, downscale, invW, invH)
+                            : sampleFiltered(currTex, fx1, fy, downscale, invW, invH);
 
     uint planeStride = padH * padW;
     uint frameBase   = f * 3u * planeStride;

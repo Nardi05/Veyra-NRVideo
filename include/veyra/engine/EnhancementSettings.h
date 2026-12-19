@@ -84,7 +84,7 @@ inline constexpr uint32_t kVfgMultiplierChoices[]={1,2,3,4,5,6,7,8};
 inline constexpr uint32_t kVfgQualityCount=6;
 inline constexpr uint32_t kDefaultVfgFlowResolution=540;
 constexpr bool validVfgMediumFlowResolution(uint32_t r){return r==540||r==720||r==864||r==1080;}
-constexpr bool validVfgHighFlowResolution(uint32_t r){return r==540||r==480||r==448||r==416||r==384;}
+constexpr bool validVfgHighFlowResolution(uint32_t r){return r==720||r==640||r==540||r==480||r==448||r==416||r==384;}
 constexpr bool vfgMixedQuality(uint32_t quality){return quality>=3&&quality<kVfgQualityCount;}
 constexpr uint32_t vfgPrimaryMode(uint32_t quality){return quality<3?quality:quality==5?1u:2u;}
 constexpr uint32_t vfgSecondaryMode(uint32_t quality){return quality==3?1u:quality==4||quality==5?0u:vfgPrimaryMode(quality);}

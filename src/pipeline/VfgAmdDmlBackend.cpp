@@ -1949,23 +1949,36 @@ bool VfgAmdDmlBackend::initialize(gfx::D3D12DeviceContext& context,
                                   unsigned multiplier,
                                   unsigned flowResolution,
                                   unsigned quality) {
+    bool retryOrtReplay = false;
     bool retryPlainOrt = false;
-    const auto start = [&](bool allowOptimized) {
+    const auto start = [&](bool allowNativeDml, bool allowOrtReplay) {
+        retryOrtReplay = false;
+        retryPlainOrt = false;
         return initializeImpl(context, queue, runtimeRoot, width, height, format, multiplier,
-                              flowResolution, quality, allowOptimized, retryPlainOrt);
+                              flowResolution, quality, allowNativeDml, allowOrtReplay,
+                              retryOrtReplay, retryPlainOrt);
     };
-    if (start(true)) return true;
+    if (start(true, true)) return true;
+    const auto deviceAlive = [&]() {
+        return context.device() && SUCCEEDED(context.device()->GetDeviceRemovedReason());
+    };
     // A driver may advertise the feature level yet reject a fused graph or
-    // shader. Retry once with the original ORT path, never on a removed device.
-    if (!retryPlainOrt || !context.device() || FAILED(context.device()->GetDeviceRemovedReason())) return false;
+    // shader. Step down one tier at a time (Native DML -> ORT Graph Replay ->
+    // Plain ORT), never retrying on a removed device.
+    if (retryOrtReplay && deviceAlive()) {
+        log::warn("amd-vfg", "Native DirectML initialization failed. Retrying with ORT DirectML graph replay.");
+        if (start(false, true)) return true;
+    }
+    if (!retryPlainOrt || !deviceAlive()) return false;
     log::warn("amd-vfg", "Optimized initialization failed. Retrying with plain ORT DirectML.");
-    return start(false);
+    return start(false, false);
 }
 
 bool VfgAmdDmlBackend::initializeImpl(gfx::D3D12DeviceContext& context, ID3D12CommandQueue* queue,
                                         const std::wstring& runtimeRoot, unsigned width, unsigned height,
                                         DXGI_FORMAT format, unsigned multiplier, unsigned flowResolution,
-                                        unsigned quality, bool allowOptimized, bool& retryPlainOrt) {
+                                        unsigned quality, bool allowNativeDml, bool allowOrtReplay,
+                                        bool& retryOrtReplay, bool& retryPlainOrt) {
     shutdown();
 
     // Supported on AMD (0x1002) and NVIDIA (0x10DE) D3D12 adapters.
@@ -2000,7 +2013,7 @@ bool VfgAmdDmlBackend::initializeImpl(gfx::D3D12DeviceContext& context, ID3D12Co
     if (quality == 2u) {
         wchar_t envBuf[16]{};
         if (GetEnvironmentVariableW(L"VEYRA_TEST_AMD_VFG_FLOW_RES", envBuf, 16) > 0) {
-            const unsigned v = unsigned(std::clamp(_wtoi(envBuf), 384, 540));
+            const unsigned v = unsigned(std::clamp(_wtoi(envBuf), 384, 720));
             if (engine::validVfgHighFlowResolution(v)) targetFlowRes = v;
         }
     }
@@ -2067,11 +2080,17 @@ bool VfgAmdDmlBackend::initializeImpl(gfx::D3D12DeviceContext& context, ID3D12Co
             regularFile(shDir / L"VfgAmdWindowCrossAttnCompact.dxil") &&
             regularFile(shDir / L"VfgAmdFlowMidWarpSlot.dxil") &&
             regularFile(shDir / L"VfgAmdFinalMergeDirect.dxil");
-        p.useNativeDml = allowOptimized && context.adapter().vendorId == kAmdVendorId && !forceOrt &&
+        // Both AMD (RDNA 2/3/4) and NVIDIA (Turing/Ampere/Ada/Blackwell) natively support
+        // standard DirectML FL 6.3 + SM 6.6 WaveSize(32) + dot2add + FP16. Allowing NVIDIA
+        // replaces 19-38 per-frame ORT submissions with a single D3D12 command list, endpoint
+        // stem caching, fused DWConv+GELU, direct multi-scale merge, and async coarse overlap.
+        const bool nativeVendor = (context.adapter().vendorId == kAmdVendorId || context.adapter().vendorId == kNvidiaVendorId);
+        p.useNativeDml = allowNativeDml && nativeVendor && !forceOrt &&
             (quality == 1u || hasNativeHighShaders) &&
             amd_vfg_detail::supportsNativeDmlFeatureLevel63(p.dmlDevice.Get());
-        p.ortGraphReplay = allowOptimized && !p.useNativeDml && !forceOrt;
-        retryPlainOrt = p.useNativeDml;
+        p.ortGraphReplay = allowOrtReplay && !p.useNativeDml && !forceOrt;
+        retryOrtReplay = p.useNativeDml && allowOrtReplay;
+        retryPlainOrt = p.useNativeDml || p.ortGraphReplay;
         wchar_t asyncBuf[16]{};
         const bool asyncOff = (GetEnvironmentVariableW(L"VEYRA_VFG_DML_ASYNC_COARSE", asyncBuf, 16) > 0 && asyncBuf[0] == L'0');
         p.useAsyncCoarse = p.useNativeDml && !asyncOff && (multiplier >= 3u);

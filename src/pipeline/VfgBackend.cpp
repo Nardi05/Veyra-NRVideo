@@ -863,6 +863,8 @@ bool VfgBackend::initialize(gfx::D3D12DeviceContext& context,const std::wstring&
         p.mediumEnvOwned=false;
     }
     // High (Mode=2, dim32) opt-in experimental flow short-edge override (default 540p installs nothing).
+    // >540p High flow tiers (640p/720p) are native DirectML only; keep CUDA VFG at its native 540p.
+    if(p.highFlowRes>540u)p.highFlowRes=540u;
     if(p.highFlowRes!=540u&&!VfgFlowScalePatch::restoreUncertain()){
         std::string why;
         if(!p.highFlowPatch.apply(vfg,p.highFlowRes,why)){

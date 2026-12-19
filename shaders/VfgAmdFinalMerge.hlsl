@@ -32,6 +32,7 @@ ByteAddressBuffer cutFlags : register(t4);
 RWTexture2D<float4> outTex : register(u0);
 SamplerState linearClamp   : register(s0);
 #include "VfgHudGuard.hlsli"
+#include "VfgCatmullRom.hlsli"
 
 float loadF16(ByteAddressBuffer buf, uint elemIdx)
 {
@@ -69,6 +70,18 @@ float2 makeWarpUv(float ox, float oy, float dx, float dy)
     float sx = clamp(ox + dx, loX, hiX);
     float sy = clamp(oy + dy, loY, hiY);
     return float2((sx + 0.5f) / float(srcW), (sy + 0.5f) / float(srcH));
+}
+
+float4 makeWarpBounds(float ox, float oy, float2 invTexSize)
+{
+    float maxX = float(srcW - 1u);
+    float maxY = float(srcH - 1u);
+    float loX = min(ox, kRimInset);
+    float hiX = max(ox, maxX - kRimInset);
+    float loY = min(oy, kRimInset);
+    float hiY = max(oy, maxY - kRimInset);
+    return float4((loX + 0.5f) * invTexSize.x, (loY + 0.5f) * invTexSize.y,
+                  (hiX + 0.5f) * invTexSize.x, (hiY + 0.5f) * invTexSize.y);
 }
 
 [numthreads(16, 16, 1)]
@@ -115,14 +128,17 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     float fOx = float(ox);
     float fOy = float(oy);
+    float2 texSize    = float2(float(srcW), float(srcH));
+    float2 invTexSize = rcp(texSize);
+    float4 uvBounds   = makeWarpBounds(fOx, fOy, invTexSize);
     float2 uv0 = makeWarpUv(fOx, fOy, dx0, dy0);
     float2 uv1 = makeWarpUv(fOx, fOy, dx1, dy1);
     float2 uv2 = makeWarpUv(fOx, fOy, dx2, dy2);
     float2 uv3 = makeWarpUv(fOx, fOy, dx3, dy3);
-    float3 c0 = prevTex.SampleLevel(linearClamp, uv0, 0.0f).rgb;
-    float3 c1 = currTex.SampleLevel(linearClamp, uv1, 0.0f).rgb;
-    float3 c2 = prevTex.SampleLevel(linearClamp, uv2, 0.0f).rgb;
-    float3 c3 = currTex.SampleLevel(linearClamp, uv3, 0.0f).rgb;
+    float3 c0 = sampleWarpCatmullRom(prevTex, linearClamp, uv0, texSize, invTexSize, uvBounds);
+    float3 c1 = sampleWarpCatmullRom(currTex, linearClamp, uv1, texSize, invTexSize, uvBounds);
+    float3 c2 = sampleWarpCatmullRom(prevTex, linearClamp, uv2, texSize, invTexSize, uvBounds);
+    float3 c3 = sampleWarpCatmullRom(currTex, linearClamp, uv3, texSize, invTexSize, uvBounds);
 
     float m0 = samplePlane(maskBuf, 0u, px0, px1, py0, py1, wx, wy);
     float m1 = samplePlane(maskBuf, 1u, px0, px1, py0, py1, wx, wy);
@@ -135,7 +151,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float e2 = exp(m2 - mMax);
     float e3 = exp(m3 - mMax);
     float invSum = 1.0f / (e0 + e1 + e2 + e3);
-
     float3 rgb = (c0 * e0 + c1 * e1 + c2 * e2 + c3 * e3) * invSum;
     [branch] if (guardHud)
         rgb = guardHudWarp(float2(fOx,fOy),rgb,float4(e0,e1,e2,e3),uv0,uv1,uv2,uv3,c0,c1,c2,c3);
